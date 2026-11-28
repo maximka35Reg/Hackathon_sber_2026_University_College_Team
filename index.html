@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Игра «Точки»</title>
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <h1>Игра «Точки»</h1>
+    <div class="wrap">
+      <div class="main">
+        <div class="bar">
+          Размер поля (4–20):
+          <input id="size" type="number" min="4" max="20" value="10">
+          
+          Время на ход, с (0 — без лимита):
+          <input id="time" type="number" min="0" max="300" value="0">
+
+          <label><input type="checkbox" id="treasure"> Клады</label>
+
+          Скорость демо/записи: <input id="speed" type="range" min="1" max="20" value="5">
+
+          <button id="new">Новая игра (локально)</button>
+          <button id="cancel">Отменить ход</button>
+          <button id="end">Закончить досрочно</button>
+        </div>
+
+        <div class="bar" id="replaybar" style="display:none">
+          <b id="rtitle"></b>
+          <button id="rauto">▶ Авто</button>
+          <button id="rstep">Шаг ▶</button>
+          <button id="rexit">Выйти из записи</button>
+        </div>
+        <div id="status"></div><div id="timer"></div><div id="msg"></div>
+        
+        <svg id="board" viewBox="0 0 100 100"></svg>
+        <p>Клик по пересечению — ставит точку, повторный клик по ней — передать ход. Чтобы обвести территорию, кликайте по соседним своим точкам и замкните контур на первой. После стены — дополнительный ход (не два подряд).</p>
+      </div>
+      <aside>
+        <h2>Против компьютера</h2>
+        <select id="level">
+          <option value="1">Простой</option>
+          <option value="2" selected>Средний</option>
+          <option value="3">Максимальный</option>
+        </select>
+
+        <button id="vsai">Играть с компьютером</button>
+
+        <h2>Демо-режим</h2>
+        <label>Чёрные:
+          <select id="levelB">
+            <option value="1">Простой</option>
+            <option value="2" selected>Средний</option>
+            <option value="3">Максимальный</option>
+          </select>
+        </label>
+
+        <label>Красные:
+          <select id="levelR">
+            <option value="1">Простой</option>
+            <option value="2" selected>Средний</option>
+            <option value="3">Максимальный</option>
+          </select>
+        </label>
+        <button id="demo">Запустить демо</button>
+
+        <h2>Онлайн-игра</h2>
+        <div id="conn">Подключаемся…</div>
+        <input id="name" placeholder="Ваше имя" maxlength="20">
+        <button id="create">Создать игру</button>
+
+        <h2>Открытые игры</h2>
+        <div id="lobby">Открытых игр пока нет</div>
+
+        <h2>Рейтинг игроков</h2>
+        <div id="rating" class="list"></div>
+
+        <h2>История игр</h2>
+        <div id="history" class="list"></div>
+      </aside>
+    </div>
+    
+    <script src="/socket.io/socket.io.js"></script>
+    <script>
+  // ===== Геометрия и проверка границы (общая для части 1 и игры) =====
+  function nb(a, b) { const dx = Math.abs(a[0]-b[0]), dy = Math.abs(a[1]-b[1]); return dx <= 1 && dy <= 1 && dx + dy > 0; }
+  function onSeg(px, py, ax, ay, bx, by) {
+    return (bx-ax)*(py-ay) - (by-ay)*(px-ax) === 0 &&
+      px >= Math.min(ax,bx) && px <= Math.max(ax,bx) && py >= Math.min(ay,by) && py <= Math.max(ay,by);
+  }
+  // 0 - снаружи, 1 - на границе, 2 - строго внутри. k=2: координаты точки удвоены (для середин рёбер)
+  function locate(px, py, P, k) {
+    k = k || 1; let ins = false; const n = P.length;
+    for (let i = 0; i < n; i++) {
+      const ax = P[i][0]*k, ay = P[i][1]*k, bx = P[(i+1)%n][0]*k, by = P[(i+1)%n][1]*k;
+      if (onSeg(px, py, ax, ay, bx, by)) return 1;
+      if ((ay > py) !== (by > py) && px < (bx-ax)*(py-ay)/(by-ay) + ax) ins = !ins;
+    }
+    return ins ? 2 : 0;
+  }
+  function cr(a, b, c) { return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]); }
+  function segX(a, b, c, d) {
+    const d1 = cr(a,b,c), d2 = cr(a,b,d), d3 = cr(c,d,a), d4 = cr(c,d,b);
+    if (((d1>0&&d2<0)||(d1<0&&d2>0)) && ((d3>0&&d4<0)||(d3<0&&d4>0))) return true;
+    return onSeg(c[0],c[1],a[0],a[1],b[0],b[1]) || onSeg(d[0],d[1],a[0],a[1],b[0],b[1]) ||
+          onSeg(a[0],a[1],c[0],c[1],d[0],d[1]) || onSeg(b[0],b[1],c[0],c[1],d[0],d[1]);
+  }
+  function selfX(P) {
+    const n = P.length, seen = new Set();
+    for (const p of P) { const k = p[0]+','+p[1]; if (seen.has(k)) return true; seen.add(k); }
+    for (let i = 0; i < n; i++) for (let j = i+2; j < n; j++) {
+      if (i === 0 && j === n-1) continue;
+      if (segX(P[i], P[(i+1)%n], P[j], P[(j+1)%n])) return true;
+    }
+    return false;
+  }
+  function sameCycle(P, Q) {
+    const n = P.length; if (Q.length !== n) return false;
+    for (let s = 0; s < n; s++) {
+      if (Q[s][0] !== P[0][0] || Q[s][1] !== P[0][1]) continue;
+      for (const d of [1, n-1]) {
+        let ok = true;
+        for (let i = 0; i < n && ok; i++) { const q = Q[(s+i*d)%n]; ok = q[0] === P[i][0] && q[1] === P[i][1]; }
+        if (ok) return true;
+      }
+    }
+    return false;
+  }
+  // g[y][x] in '.', 'R', 'B'; T = [{poly:[[x,y],..]}]. Возвращает строку-ошибку или {ins:[индексы территорий внутри]}
+  function validate(g, T, P) {
+    const n = P.length;
+    for (let i = 0; i < n; i++) if (!nb(P[i], P[(i+1)%n])) return 'Not neighbors';
+    for (const p of P) { const c = g[p[1]] && g[p[1]][p[0]]; if (c !== 'R' && c !== 'B') return 'No point'; }
+    const c0 = g[P[0][1]][P[0][0]];
+    if (P.some(p => g[p[1]][p[0]] !== c0)) return 'Different colors';
+    if (selfX(P)) return 'Self-intersection';
+    if (T.some(t => sameCycle(P, t.poly))) return 'Duplicate';
+    for (const t of T) for (let i = 0; i < n; i++) {
+      const a = P[i], b = P[(i+1)%n];
+      if (locate(a[0], a[1], t.poly) === 2 || locate(a[0]+b[0], a[1]+b[1], t.poly, 2) === 2) return 'Inside';
+    }
+    const ins = [];
+    T.forEach((t, i) => {
+      const m = t.poly.length;
+      if (t.poly.every((a, j) => { const b = t.poly[(j+1)%m];
+        return locate(a[0], a[1], P) > 0 && locate(a[0]+b[0], a[1]+b[1], P, 2) > 0; })) ins.push(i);
+    });
+    return { ins };
+  }
+
+    </script>
+    <script>
+  // ===== Компьютерный соперник (часть 4): три уровня сложности =====
+  // Компьютер играет теми же правилами: он «кликает» по полю через handleClick, поэтому все ходы проходят общую проверку.
+  const AI_NAMES = { 1: 'простой', 2: 'средний', 3: 'максимальный' };
+  const aiLevel = () => +document.getElementById('level').value;
+  const D8 = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+  const foeOf = c => c === 'B' ? 'R' : 'B';
+  const isAI = () => vsAI && (demo || cur === aiSide);          // сейчас ходит компьютер
+  const lvOf = id => +document.getElementById(id).value;
+  const lvB = () => lvOf('levelB'), lvR = () => lvOf('levelR');   // уровни в демо-режиме
+  const spd = () => demo ? 5 / (+document.getElementById('speed').value || 5) : 1;   // множитель задержек (скорость демо)
+  const rnd = a => a[Math.floor(Math.random() * a.length)];
+  const cellAt = (x, y) => (g[y] && g[y][x]) || '';
+  const countNb = (x, y, c) => D8.filter(([dx, dy]) => cellAt(x + dx, y + dy) === c).length;
+  function freePoints() {
+    const r = [];
+    for (let y = 0; y <= N; y++) for (let x = 0; x <= N; x++) if (g[y][x] === '.' && !inTerr(x, y)) r.push([x, y]);
+    return r;
+  }
+  const hasFree = () => freePoints().length > 0;
+  function near2(x, y) {
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const v = cellAt(x + dx, y + dy); if (v === 'R' || v === 'B') return true; }
+    return false;
+  }
+
+  // Выгода от стены: площадь + захваченные территории соперника - свои вложенные + точки соперника внутри
+  function evalWall(color, P, foes) {
+    const v = validate(g, T, P); if (typeof v === 'string') return -1;
+    let val = area(P);
+    for (const i of v.ins) val += T[i].c === color ? -area(T[i].poly) : area(T[i].poly);
+    for (const f of foes) if (locate(f[0], f[1], P) === 2) val += 1;
+    return val;
+  }
+  // Поиск лучшей замкнутой стены из точек цвета color. through — искать только циклы через эту точку.
+  function findWall(color, maxLen, budget, through) {
+    const foe = foeOf(color), foes = [], own = [], W = N + 1;
+    for (let y = 0; y <= N; y++) for (let x = 0; x <= N; x++) {
+      if (g[y][x] === foe) foes.push([x, y]); else if (g[y][x] === color && !inTerr(x, y)) own.push([x, y]);
+    }
+    let best = null, bestV = 0.4, nodes = 0; const t0 = Date.now(), lim = through ? 12 : 200;
+    for (const s of (through ? [through] : own)) {
+      const sid = s[1] * W + s[0], path = [s], seen = new Set([sid]);
+      const dfs = c => {
+        for (const [dx, dy] of D8) {
+          if (nodes > budget) return;
+          const x = c[0] + dx, y = c[1] + dy;
+          if (x < 0 || y < 0 || x > N || y > N || g[y][x] !== color || inTerr(x, y)) continue;
+          const k = y * W + x; if (seen.has(k) || (!through && k < sid)) continue;
+          if ((++nodes & 127) === 0 && Date.now() - t0 > lim) nodes = budget + 1;   // ограничение по времени
+          path.push([x, y]); seen.add(k);
+          if (path.length >= 3 && nb([x, y], s)) { const v = evalWall(color, path, foes); if (v > bestV) { bestV = v; best = path.map(a => a.slice()); } }
+          if (path.length < maxLen && Math.max(Math.abs(x - s[0]), Math.abs(y - s[1])) <= maxLen - path.length) dfs([x, y]);
+          path.pop(); seen.delete(k);
+        }
+      };
+      dfs(s);
+      if (nodes > budget) break;
+    }
+    return best ? { path: best, value: bestV } : null;
+  }
+
+  // Средний уровень: ставит точки рядом со своими и чужими точками
+  function heur(free) {
+    const near = free.filter(([x, y]) => near2(x, y)), pool = near.length ? near : free;
+    const c = N / 2; let best = pool[0], bs = -1e9;
+    for (const [x, y] of pool) {
+      const s = 3 * countNb(x, y, cur) + 2 * countNb(x, y, foeOf(cur)) - 0.05 * (Math.abs(x - c) + Math.abs(y - c)) + Math.random() * 2;
+      if (s > bs) { bs = s; best = [x, y]; }
+    }
+    return best;
+  }
+
+  // Возвращает список кликов для хода компьютера
+  function planAI() {
+    if (path.length) doCancel();
+    const me = cur, foe = foeOf(me), lvl = forceRandom ? 1 : demo ? (me === 'B' ? lvB() : lvR()) : aiLevel(); forceRandom = false;
+    const free = freePoints(); if (!free.length) return [];
+    const wall = w => [...w.path, w.path[0]];
+    if (lvl === 1) { const p = rnd(free); return [p, p]; }                       // простой: случайная точка
+    const W0 = findWall(me, lvl === 3 ? 14 : 8, lvl === 3 ? 40000 : 15000);       // стена из уже стоящих точек
+    if (lvl === 2) { if (W0) return wall(W0); const p = heur(free); return [p, p]; }
+    // максимальный: перебор точек с «заглядыванием вперёд» — своя угроза + блокировка угрозы соперника
+    let cands = free.filter(([x, y]) => near2(x, y));
+    if (!cands.length) { const c = N / 2; const p = free.sort((a, b) => Math.hypot(a[0]-c, a[1]-c) - Math.hypot(b[0]-c, b[1]-c))[0]; return [p, p]; }
+    if (cands.length > 45) cands = cands.sort(() => Math.random() - 0.5).slice(0, 45);
+    let best = null, bs = -1e9;
+    const t1 = Date.now();
+    for (const p of cands) {
+      if (Date.now() - t1 > 900) break;
+      const [x, y] = p;
+      g[y][x] = me; const a = findWall(me, 10, 1500, p);
+      g[y][x] = foe; const t = findWall(foe, 10, 1500, p);
+      g[y][x] = '.';
+      const s = (a ? a.value : 0) + 0.9 * (t ? t.value : 0) + 0.3 * countNb(x, y, me) + 0.15 * countNb(x, y, foe) + Math.random() * 0.2;
+      if (s > bs) { bs = s; best = { p, a }; }
+    }
+    if (W0 && (!extra || W0.value >= bs)) return wall(W0);
+    if (best.a) return wall(best.a);          // поставить точку и сразу замкнуть стену через неё
+    return [best.p, best.p];
+  }
+
+  function schedAI() {
+    if (!vsAI || over || online || !isAI() || aiBusy) return;
+    aiBusy = true; const tok = ++aiToken;
+    setTimeout(() => aiTurn(tok), 500 * spd());
+  }
+  function aiTurn(tok) {
+    if (tok !== aiToken || over) return;
+    const clicks = planAI(); let i = 0;
+    const step = () => {
+      if (tok !== aiToken || over) return;
+      if (i < clicks.length) { const c = clicks[i++]; handleClick(c[0], c[1]); return setTimeout(step, 280 * spd()); }
+      if (isAI() && path.length) { doCancel(); forceRandom = true; }       // защита: ход не удался — повторим случайно
+      aiBusy = false; schedAI();
+    };
+    step();
+  }
+  document.getElementById('vsai').onclick = () => {
+    if (online) { if (!confirm('Выйти из онлайн-игры?')) return; leaveOnline(); }
+    if (replay) leaveReplay();
+    aiToken++; aiBusy = false; vsAI = true; demo = false; aiSide = 'R';
+    newGame(); msg('Вы играете чёрными и ходите первым. Уровень компьютера можно менять в любой момент.');
+  };
+  document.getElementById('level').onchange = () => draw();
+  document.getElementById('demo').onclick = () => {   // демо-режим: компьютер играет сам с собой
+    if (online) { if (!confirm('Выйти из онлайн-игры?')) return; leaveOnline(); }
+    if (replay) leaveReplay();
+    aiToken++; aiBusy = false; vsAI = true; demo = true;
+    newGame(); msg('Демо-режим: компьютер играет сам с собой. Уровни и скорость можно менять на ходу.');
+  };
+  document.getElementById('levelB').onchange = document.getElementById('levelR').onchange = () => draw();
+
+    </script>
+    <script>
+  // ===== Игра «Точки»: два игрока за одним компьютером (часть 2) =====
+  // Первый игрок — чёрный (B), второй — красный (R). Зависит от core.js.
+  const S = 30, M = 24, NAME = { B: 'Чёрный', R: 'Красный' }, COL = { B: '#222', R: '#e53935' };
+  const svg = document.getElementById('board'), $ = id => document.getElementById(id);
+  let N, g, T, cur, extra, path, placed, over, online = false, mySide = null,
+      vsAI = false, aiSide = 'R', aiBusy = false, aiToken = 0, forceRandom = false,
+      timeLimit = 0, deadline = 0, turnNo = 0, timeoutSent = false,
+      demo = false, replay = null, treasures = [];
+
+  function newGame(n, trs) {
+    N = (typeof n === 'number') ? n : +$('size').value;
+    if (!(N >= 4 && N <= 20)) return alert('Размер поля — от 4 до 20');
+    g = Array.from({ length: N + 1 }, () => Array(N + 1).fill('.'));
+    T = []; treasures = Array.isArray(trs) ? trs : ($('treasure').checked ? genTreasures(N) : []); cur = 'B'; extra = false; path = []; placed = null; over = false; turnNo = 0;
+    startTimer(); msg(''); draw();
+  }
+  const msg = t => $('msg').textContent = t;
+  const inTerr = (x, y) => T.some(t => locate(x, y, t.poly) === 2);
+  function area(P) { let s = 0; P.forEach((a, i) => { const b = P[(i+1) % P.length]; s += a[0]*b[1] - b[0]*a[1]; }); return Math.abs(s) / 2 + bonus(P); }
+  // Клады: захват клетки с кладом = 5 (вместо 1), половины клетки (по диагонали) = 2 (вместо 0.5)
+  function bonus(P) {
+    let b = 0;
+    for (const [cx, cy] of treasures) { const l = locate(2*cx + 1, 2*cy + 1, P, 2); if (l === 2) b += 4; else if (l === 1) b += 1.5; }
+    return b;
+  }
+  function genTreasures(n) {
+    const k = Math.max(1, Math.round(n * n * 0.08)), s = new Set();
+    while (s.size < k) s.add(Math.floor(Math.random() * n) + ',' + Math.floor(Math.random() * n));
+    return [...s].map(v => v.split(',').map(Number));
+  }
+  function score() { const r = { B: 0, R: 0 }; T.forEach(t => r[t.c] += area(t.poly)); return r; }
+
+  function pass() {
+    cur = cur === 'B' ? 'R' : 'B'; extra = false; path = []; placed = null; startTimer();
+    // конец игры: нет свободных точек вне захваченных территорий
+    if (!hasFree()) return finish();
+    draw();
+  }
+  function finish() {
+    over = true; const s = score();
+    if (online && socket) socket.emit('result', { B: s.B, R: s.R });
+    msg(`Игра окончена. Чёрный: ${s.B}, красный: ${s.R}. ` + (s.B === s.R ? 'Ничья!' : s.B > s.R ? 'Победил чёрный!' : 'Победил красный!'));
+    draw();
+  }
+  function offerEnd() {
+    if (over || replay) return;
+    if (vsAI) { if (demo) return finish(); const s = score(); return s[aiSide] >= s[aiSide === 'R' ? 'B' : 'R'] ? finish() : msg('Компьютер отказывается заканчивать игру: он проигрывает'); }
+    if (online) { socket.emit('offerEnd'); return msg('Предложение отправлено, ждём ответа соперника…'); }
+    if (confirm(`${NAME[cur]} предлагает закончить игру. Соперник согласен?`)) finish();
+  }
+  function cancel() {
+    if (over || replay) return;
+    if (vsAI && (isAI() || aiBusy)) return;
+    if (online) { if (cur === mySide) sendAction({ t: 'cancel' }); return; }
+    doCancel();
+  }
+  function doCancel() {
+    if (over) return;
+    if (placed && g[placed[1]][placed[0]] === cur) g[placed[1]][placed[0]] = '.';
+    placed = null; path = []; msg(''); draw();
+  }
+
+  function closeWall() {
+    const v = validate(g, T, path);
+    if (typeof v === 'string') return msg('Стена некорректна: ' + v);
+    const P = path.map(a => a.slice());
+    T = T.filter((t, i) => !v.ins.includes(i));                 // вложенные территории: остаётся только внешняя стена
+    for (let y = 0; y <= N; y++) for (let x = 0; x <= N; x++)   // точки соперника внутри становятся нашими
+      if (g[y][x] !== '.' && g[y][x] !== cur && locate(x, y, P) === 2) g[y][x] = cur;
+    T.push({ c: cur, poly: P });
+    path = []; placed = null;
+    if (extra) return pass();                                   // два внеочередных хода подряд нельзя
+    extra = true; startTimer(); if (!hasFree()) return finish(); msg('Стена построена — дополнительный ход!');
+  }
+
+  svg.onclick = e => {
+    if (over || replay) return;
+    if (vsAI && (isAI() || aiBusy)) return msg('Ход компьютера…');
+    const r = svg.getBoundingClientRect(), k = (N*S + 2*M) / r.width;
+    const x = Math.round(((e.clientX - r.left) * k - M) / S), y = Math.round(((e.clientY - r.top) * k - M) / S);
+    if (x < 0 || y < 0 || x > N || y > N) return;
+    if (online) { if (cur !== mySide) return msg('Сейчас ход соперника'); return sendAction({ t: 'click', x, y }); }
+    handleClick(x, y);
+  };
+  function handleClick(x, y) {
+    if (over) return;
+    msg(''); const p = [x, y], c = g[y][x];
+    if (!path.length) {
+      if (c === '.') {
+        if (inTerr(x, y)) return msg('Нельзя ставить точку на захваченной территории');
+        g[y][x] = cur; placed = p; path = [p];
+      } else if (c === cur && !inTerr(x, y)) path = [p];        // строим стену от уже стоящей точки
+      else return;
+    } else if (x === path[0][0] && y === path[0][1]) {
+      if (path.length === 1) { if (placed) return pass(); path = []; }  // повторный клик по новой точке — конец хода
+      else if (path.length < 3) return msg('В стене должно быть минимум 3 точки');
+      else closeWall();
+    } else if (c !== cur) return msg('Нужна точка вашего цвета');
+    else if (!nb(path[path.length-1], p)) return msg('Точка не соседняя с последней');
+    else if (path.some(q => q[0] === x && q[1] === y)) return msg('Эта точка уже в стене');
+    else if (inTerr(x, y)) return msg('Нельзя заходить внутрь территории');
+    else path.push(p);
+    draw();
+  };
+
+  function draw() {
+    const W = N*S + 2*M, pt = P => P.map(a => `${M + a[0]*S},${M + a[1]*S}`).join(' ');
+    svg.setAttribute('viewBox', `0 0 ${W} ${W}`);
+    let s = '';
+    for (let i = 0; i <= N; i++) s += `<path d="M${M + i*S} ${M}V${M + N*S}M${M} ${M + i*S}H${M + N*S}" stroke="#cfd3dc"/>`;
+    treasures.forEach(([cx, cy]) => s += `<text x="${M + cx*S + S/2}" y="${M + cy*S + S/2}" text-anchor="middle" dominant-baseline="central" font-size="18" fill="#f5a623">★</text>`);
+    T.forEach(t => s += `<polygon points="${pt(t.poly)}" fill="${COL[t.c]}" fill-opacity=".18" stroke="${COL[t.c]}" stroke-width="4" stroke-linejoin="round"/>`);
+    if (path.length > 1) s += `<polyline points="${pt(path)}" fill="none" stroke="${COL[cur]}" stroke-width="3" stroke-dasharray="6 4"/>`;
+    g.forEach((row, y) => row.forEach((c, x) => { if (c !== '.') s += `<circle cx="${M + x*S}" cy="${M + y*S}" r="5.5" fill="${COL[c]}"/>`; }));
+    if (path.length) s += `<circle cx="${M + path[0][0]*S}" cy="${M + path[0][1]*S}" r="10" fill="none" stroke="${COL[cur]}" stroke-width="2"/>`;
+    svg.innerHTML = s;
+    const sc = score();
+    $('status').innerHTML = `<b style="color:${COL[cur]}">Ход: ${NAME[cur].toLowerCase()}${extra ? ' (дополнительный)' : ''}</b> &nbsp;|&nbsp; Чёрный: ${sc.B} &nbsp; Красный: ${sc.R}` + (vsAI ? (demo ? ` &nbsp;|&nbsp; Демо: чёрные — ${AI_NAMES[lvB()]}, красные — ${AI_NAMES[lvR()]}` : ` &nbsp;|&nbsp; Компьютер (красные): ${AI_NAMES[aiLevel()]}`) : '') + (online ? ` &nbsp;|&nbsp; Вы — ${mySide === 'B' ? 'чёрные' : 'красные'}` : '');
+    schedAI();
+  }
+  // ----- Таймер на ход (часть 5) -----
+  function startTimer() {
+    timeLimit = Math.max(0, Math.min(300, parseInt($('time').value) || 0));
+    deadline = timeLimit ? Date.now() + timeLimit * 1000 : 0;
+    turnNo++; timeoutSent = false; tick();
+  }
+  function timeoutPass() {            // время вышло: ход переходит к сопернику (уже поставленная точка остаётся)
+    if (over) return;
+    msg(`${NAME[cur]}: время вышло, ход передан сопернику`); pass();
+  }
+  function tick() {
+    const el = $('timer');
+    if (over || !deadline) { el.textContent = over || !timeLimit ? '' : ''; return; }
+    if (isAI()) { el.textContent = '⏱ компьютер думает…'; el.className = ''; return; }  // ход компьютера не ограничиваем
+    const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    el.textContent = `⏱ ${NAME[cur].toLowerCase()}: ${left} с`; el.className = left <= 5 ? 'low' : '';
+    if (left > 0) return;
+    if (online) { if (cur === mySide && !timeoutSent) { timeoutSent = true; sendAction({ t: 'timeout', n: turnNo }); } }  // онлайн: сообщает тот, чей ход
+    else timeoutPass();
+  }
+  setInterval(tick, 250);
+
+  $('new').onclick = () => { if (online) { if (!confirm('Выйти из онлайн-игры?')) return; leaveOnline(); } if (replay) leaveReplay(); vsAI = false; demo = false; aiBusy = false; aiToken++; newGame(); }; $('cancel').onclick = cancel; $('end').onclick = offerEnd;
+  newGame();
+
+    </script>
+    <script>
+  // ===== Онлайн-режим (часть 3): лобби и игра через socket.io =====
+  // Сервер лишь пересылает действия игроков (click/cancel/finish) обоим участникам,
+  // а правила на обеих сторонах применяет одна и та же логика (core.js + game.js).
+  let socket = null, hosting = false;
+  const myName = () => $('name').value.trim() || 'Игрок';
+  const sendAction = a => socket.emit('action', a);
+
+  function leaveOnline() { socket.emit('leaveGame'); online = false; mySide = null; hosting = false; renderLobby(lastLobby); }
+  let lastLobby = [];
+  function renderLobby(list) {
+    lastLobby = list; const box = $('lobby'); box.innerHTML = '';
+    $('create').textContent = hosting ? 'Отменить ожидание' : 'Создать игру';
+    $('create').disabled = online && !hosting;
+    if (!list.length) { box.textContent = 'Открытых игр пока нет'; return; }
+    list.forEach(r => {
+      const row = document.createElement('div'); row.className = 'row';
+      const t = document.createElement('span'); t.textContent = `${r.host} · поле ${r.N}${r.time ? ' · ' + r.time + ' с' : ''}${r.treasure ? ' · клады' : ''}`; row.appendChild(t);
+      if (r.hostId === socket.id) { const s = document.createElement('i'); s.textContent = 'ваша'; row.appendChild(s); }
+      else if (!online) {
+        const b = document.createElement('button'); b.textContent = 'Играть';
+        b.onclick = () => socket.emit('joinGame', { id: r.id, name: myName() }); row.appendChild(b);
+      }
+      box.appendChild(row);
+    });
+  }
+
+  if (typeof io === 'undefined') {
+    $('conn').textContent = 'Нет сервера: откройте http://localhost:3001'; $('create').disabled = true;
+  } else {
+    socket = io();
+    socket.on('connect', () => { $('conn').textContent = 'Подключено'; $('conn').className = 'ok'; });
+    socket.on('disconnect', () => { $('conn').textContent = 'Нет связи с сервером'; $('conn').className = ''; });
+    socket.on('lobby', renderLobby);
+    socket.on('waiting', () => { hosting = true; renderLobby(lastLobby); msg('Ждём соперника…'); });
+    socket.on('errorMsg', m => alert(m));
+    socket.on('connect_error', () => { $('conn').textContent = 'Не удаётся подключиться к серверу'; $('conn').className = ''; });
+    socket.on('start', d => {
+      if (replay) leaveReplay(); vsAI = false; demo = false; aiBusy = false; aiToken++;
+      online = true; hosting = false; mySide = d.side; $('size').value = d.N; $('time').value = d.time || 0; $('treasure').checked = !!(d.treasures && d.treasures.length); newGame(d.N, d.treasures || []); renderLobby(lastLobby);
+      msg(`Игра с «${d.opponent}». Вы играете ${d.side === 'B' ? 'чёрными (ходите первым)' : 'красными'}.`);
+    });
+    socket.on('action', a => {
+      if (a.t === 'click') handleClick(a.x, a.y); else if (a.t === 'cancel') doCancel(); else if (a.t === 'finish') finish();
+      else if (a.t === 'timeout' && a.n === turnNo) timeoutPass();
+    });
+    socket.on('offerEnd', () => socket.emit('endAnswer', confirm('Соперник предлагает закончить игру. Согласны?')));
+    socket.on('endDeclined', () => msg('Соперник отказался заканчивать игру'));
+    socket.on('opponentLeft', () => {
+      online = false; hosting = false; renderLobby(lastLobby);
+      if (!over) { over = true; msg('Соперник покинул игру'); draw(); }
+    });
+    $('create').onclick = () => {
+      if (hosting) { socket.emit('leaveGame'); hosting = false; renderLobby(lastLobby); return msg(''); }
+      const n = +$('size').value; if (!(n >= 4 && n <= 20)) return alert('Размер поля — от 4 до 20');
+      if (!socket.connected) return alert('Нет связи с сервером');
+      socket.emit('createGame', { name: myName(), N: n, time: +$('time').value || 0, treasure: $('treasure').checked });
+      msg('Создаём игру…');
+      setTimeout(() => { if (!hosting && !online) alert('Сервер не ответил. Убедитесь, что запущен server.js из этого проекта (перезапустите: node server.js)'); }, 3000);
+    };
+  }
+
+    </script>
+    <script>
+  // ===== История игр, рейтинг и просмотр записи партии (часть 5) =====
+  const fmt = d => new Date(d).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  function mk(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+
+  async function loadHistory() {
+    try {
+      const [h, r] = await Promise.all([fetch('/api/history').then(x => x.json()), fetch('/api/rating').then(x => x.json())]);
+      const hb = $('history'), rb = $('rating'); hb.innerHTML = ''; rb.innerHTML = '';
+      if (!h.length) hb.textContent = 'Сыгранных игр пока нет';
+      h.forEach(g => {
+        const row = mk('div', null, 'row col'), who = g.winner === 'B' ? g.black : g.red;
+        row.appendChild(mk('span', `${fmt(g.date)} · ${g.black} (чёрные) — ${g.red} (красные)`));
+        row.appendChild(mk('span', (g.forfeit ? `соперник вышел, победил ${who}` : `${g.scoreB} : ${g.scoreR}, ` + (g.winner === 'D' ? 'ничья' : 'победил ' + who)) + (g.treasures && g.treasures.length ? ' · клады' : ''), 'sub'));
+        const b = mk('button', 'Смотреть'); b.onclick = () => watch(g.id); row.appendChild(b); hb.appendChild(row);
+      });
+      if (!r.length) rb.textContent = 'Рейтинг пока пуст';
+      r.slice(0, 10).forEach((p, i) => {
+        const row = mk('div', null, 'row'); row.appendChild(mk('span', `${i + 1}. ${p.name}`));
+        row.appendChild(mk('i', `${p.points} оч. (${p.wins}-${p.draws}-${p.losses})`)); rb.appendChild(row);
+      });
+    } catch (e) { $('history').textContent = 'История доступна при запущенном сервере'; }
+  }
+  async function watch(id) {
+    try { startReplay(await fetch('/api/history/' + id).then(x => x.json())); } catch (e) { alert('Не удалось загрузить запись'); }
+  }
+
+  function applyAction(a) {
+    if (a.t === 'click') handleClick(a.x, a.y); else if (a.t === 'cancel') doCancel();
+    else if (a.t === 'finish') finish(); else if (a.t === 'timeout' && a.n === turnNo) timeoutPass();
+  }
+  function startReplay(rec) {
+    if (online) { if (!over) return alert('Сначала завершите онлайн-игру'); leaveOnline(); }
+    leaveReplay(); vsAI = false; demo = false; aiBusy = false; aiToken++;
+    replay = { rec, i: 0, auto: false, tid: 0, prevTime: $('time').value };
+    $('size').value = rec.N; $('time').value = 0; $('treasure').checked = !!(rec.treasures && rec.treasures.length);
+    newGame(rec.N, rec.treasures || []);
+    $('replaybar').style.display = 'flex'; $('rauto').textContent = '▶ Авто';
+    $('rtitle').textContent = `Запись: ${rec.black} (чёрные) — ${rec.red} (красные)`;
+    msg('Нажмите «Авто» или «Шаг»; скорость регулируется ползунком.');
+  }
+  function leaveReplay() {
+    if (!replay) return;
+    clearTimeout(replay.tid); $('time').value = replay.prevTime; replay = null; $('replaybar').style.display = 'none';
+  }
+  function replayStep() {
+    if (!replay || over) return false;
+    const a = replay.rec.actions[replay.i];
+    if (!a) { msg('Запись закончилась'); return false; }
+    replay.i++; applyAction(a); return !over;
+  }
+  function autoLoop() {
+    if (!replay || !replay.auto) return;
+    if (!replayStep()) { replay.auto = false; $('rauto').textContent = '▶ Авто'; return; }
+    replay.tid = setTimeout(autoLoop, 1500 / (+$('speed').value || 5));
+  }
+  $('rauto').onclick = () => {
+    if (!replay) return; replay.auto = !replay.auto; clearTimeout(replay.tid);
+    $('rauto').textContent = replay.auto ? '⏸ Пауза' : '▶ Авто'; if (replay.auto) autoLoop();
+  };
+  $('rstep').onclick = () => { if (!replay) return; replay.auto = false; clearTimeout(replay.tid); $('rauto').textContent = '▶ Авто'; replayStep(); };
+  $('rexit').onclick = () => { leaveReplay(); newGame(); };
+
+  loadHistory();
+  if (socket) socket.on('historyUpdated', loadHistory);
+
+    </script>
+</body>
+</html>
